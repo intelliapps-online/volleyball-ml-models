@@ -5,11 +5,20 @@ This module provides a Trainer class that can handle training for both YOLO and 
 using configuration files and the existing training patterns.
 """
 
+import inspect
 import logging
+import os
+import shutil
+import stat
+import tempfile
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Union, Optional, Dict, Any
+
+import torch
 from transformers import TrainingArguments, Trainer
 from ultralytics import YOLO
+from ultralytics.nn import tasks as yolo_tasks
 
 from ..settings import YOLOTrainingConfig, VideoMAETrainingConfig
 from .utils import (
@@ -17,6 +26,96 @@ from .utils import (
     compute_videomae_metrics, create_yolo_training_args, validate_dataset_path,
     save_training_results, get_optimal_batch_size
 )
+
+# The only checkpoint a YOLO resume may load, relative to the configured output directory.
+YOLO_RESUME_CHECKPOINT = Path("weights") / "last.pt"
+
+
+class UnsafeCheckpointError(Exception):
+    """A resume checkpoint was rejected instead of being loaded."""
+
+
+def _yolo_restricted_loading_supported() -> bool:
+    """Whether Ultralytics can load checkpoints with `weights_only=True` and its class allow-list.
+
+    Ultralytics silently falls back to an unrestricted load on torch < 2.6, so that is checked here too.
+    """
+    return (
+        hasattr(yolo_tasks, "SAFE_LOAD")
+        and hasattr(torch.serialization, "get_unsafe_globals_in_checkpoint")
+        and "safe_only" in inspect.signature(yolo_tasks.torch_safe_load).parameters
+    )
+
+
+@contextmanager
+def _yolo_restricted_loading():
+    """Make every Ultralytics checkpoint load inside the block use its restricted (`weights_only`) loader.
+
+    A resumed run also loads files named inside the checkpoint (e.g. `distill_model`) and the weights it
+    writes back to the output directory, so restricting only the first load is not enough.
+    """
+    previous = yolo_tasks.SAFE_LOAD
+    yolo_tasks.SAFE_LOAD = True
+    try:
+        yield
+    finally:
+        yolo_tasks.SAFE_LOAD = previous
+
+
+def _copy_yolo_resume_checkpoint(run_dir: Path, destination: Path) -> bool:
+    """Copy `run_dir/weights/last.pt` to `destination`, refusing anything but a regular file.
+
+    Each component below `run_dir` is opened relative to its parent without following symlinks, and the
+    contents are copied from that single descriptor. Callers load `destination`, which nobody else can
+    write, so the file cannot be swapped between this check and the loads Ultralytics performs.
+
+    Returns:
+        False if there is no checkpoint to resume from.
+    """
+    cloexec = getattr(os, "O_CLOEXEC", 0)
+    no_follow = os.O_RDONLY | os.O_NOFOLLOW | cloexec
+    try:
+        parent_fd = os.open(run_dir, os.O_RDONLY | os.O_DIRECTORY | cloexec)
+    except FileNotFoundError:
+        return False
+    try:
+        *dirs, name = YOLO_RESUME_CHECKPOINT.parts
+        for part in dirs:
+            child_fd = os.open(part, no_follow | os.O_DIRECTORY, dir_fd=parent_fd)
+            os.close(parent_fd)
+            parent_fd = child_fd
+        # O_NONBLOCK keeps a FIFO planted in place of the checkpoint from blocking the open.
+        checkpoint_fd = os.open(name, no_follow | os.O_NONBLOCK, dir_fd=parent_fd)
+    except FileNotFoundError:
+        return False
+    except OSError as e:
+        raise UnsafeCheckpointError(
+            f"{run_dir / YOLO_RESUME_CHECKPOINT} is not a regular file inside the run directory: {e}"
+        ) from e
+    finally:
+        os.close(parent_fd)
+
+    with os.fdopen(checkpoint_fd, "rb") as source:
+        if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+            raise UnsafeCheckpointError(f"{run_dir / YOLO_RESUME_CHECKPOINT} is not a regular file")
+        with open(destination, "xb") as target:
+            shutil.copyfileobj(source, target)
+    return True
+
+
+def _videomae_resume_loads_weights_only() -> bool:
+    """Whether the installed transformers/torch load every resume file with `weights_only=True`.
+
+    transformers >= 4.52 guards its resume loads with `check_torch_load_is_safe`, which requires torch >= 2.6
+    (where `torch.load` defaults to `weights_only=True`). Older combinations unpickle optimizer, scheduler
+    and RNG state from the checkpoint directory.
+    """
+    try:
+        from transformers.utils.import_utils import check_torch_load_is_safe
+        check_torch_load_is_safe()
+    except (ImportError, ValueError):
+        return False
+    return True
 
 
 class UnifiedTrainer:
@@ -105,22 +204,40 @@ class UnifiedTrainer:
                 plots=True,
                 seed=1368
             )
+            # Ultralytics writes weights to <save_dir>/weights, which is where resume reads them back.
+            run_dir = Path(config.output.save_dir).resolve()
+            train_args['save_dir'] = str(run_dir)
+            restricted_loading = _yolo_restricted_loading_supported()
             
-            # Add resume checkpoint if requested
-            if resume:
-                # Look for latest checkpoint
-                runs_dir = Path(config.output.save_dir)
-                if runs_dir.exists():
-                    checkpoints = list(runs_dir.rglob("*.pt"))
-                    if checkpoints:
-                        latest_checkpoint = max(checkpoints, key=lambda x: x.stat().st_mtime)
-                        train_args['resume'] = str(latest_checkpoint)
-                        self.logger.info(f"Resuming from checkpoint: {latest_checkpoint}")
-            
-            self.logger.info(f"Training arguments: {train_args}")
-            
-            # Start training
-            results = model.train(**train_args)
+            with tempfile.TemporaryDirectory(prefix="yolo-resume-") as private_dir:
+                if resume:
+                    if not restricted_loading:
+                        self.logger.error(
+                            "Refusing to resume: this Ultralytics/torch version cannot load checkpoints with "
+                            "weights_only=True (requires torch >= 2.6 and Ultralytics with ULTRALYTICS_SAFE_LOAD)."
+                        )
+                        return False
+                    checkpoint = Path(private_dir) / YOLO_RESUME_CHECKPOINT.name
+                    try:
+                        found = _copy_yolo_resume_checkpoint(run_dir, checkpoint)
+                        if found:
+                            yolo_tasks.torch_safe_load(str(checkpoint), safe_only=True)
+                    except Exception as e:
+                        self.logger.error(f"Refusing to resume from {run_dir / YOLO_RESUME_CHECKPOINT}: {e}")
+                        return False
+                    if found:
+                        train_args['resume'] = str(checkpoint)
+                        self.logger.info(f"Resuming from checkpoint: {run_dir / YOLO_RESUME_CHECKPOINT}")
+                    else:
+                        self.logger.warning(
+                            f"No checkpoint at {run_dir / YOLO_RESUME_CHECKPOINT}; starting a new training run."
+                        )
+                
+                self.logger.info(f"Training arguments: {train_args}")
+                
+                # Start training
+                with _yolo_restricted_loading() if restricted_loading else nullcontext():
+                    results = model.train(**train_args)
             
             # Save results
             save_training_results(
@@ -207,6 +324,12 @@ class UnifiedTrainer:
             
             # Add resume checkpoint if requested
             if resume:
+                if not _videomae_resume_loads_weights_only():
+                    self.logger.error(
+                        "Refusing to resume: the installed transformers/torch would unpickle checkpoint files "
+                        "(requires transformers >= 4.52 and torch >= 2.6)."
+                    )
+                    return False
                 # Look for latest checkpoint
                 output_dir = Path(config.output.output_dir)
                 if output_dir.exists():
