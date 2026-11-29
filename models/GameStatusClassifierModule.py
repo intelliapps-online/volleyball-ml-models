@@ -9,12 +9,14 @@ import time
 from typing import List, Optional, Union, Dict, Any, Tuple
 import numpy as np
 import cv2
-from transformers import VideoMAEImageProcessor, VideoMAEForVideoClassification
 import torch
 
 from ..enums import GameState
 from ..core.data_structures import GameStateResult
 from ..utils.logger import logger
+from ..utils.trusted_models import (
+    load_videomae_checkpoint, build_videomae_model, build_videomae_processor
+)
 
 
 class GameStatusClassifierModule:
@@ -34,7 +36,8 @@ class GameStatusClassifierModule:
         Initialize game status classifier.
 
         Args:
-            model_path: Path to VideoMAE model checkpoint
+            model_path: VideoMAE checkpoint directory inside VOLLEYBALL_TRUSTED_MODELS,
+                or the pinned HuggingFace model name
             device: Device to run inference on
             num_frames: Number of frames to use for classification
             resize_to: Spatial size to resize frames to (height, width)
@@ -65,10 +68,15 @@ class GameStatusClassifierModule:
         ]
 
     def _load_model(self):
-        """Load VideoMAE model and processor."""
+        """Load VideoMAE model and processor.
+
+        Raises:
+            UntrustedModelError: If the model path is not a trusted source
+        """
+        checkpoint = load_videomae_checkpoint(self.model_path)
         try:
-            self.processor = VideoMAEImageProcessor.from_pretrained(self.model_path)
-            self.model = VideoMAEForVideoClassification.from_pretrained(self.model_path, dtype=torch.float16)
+            self.processor = build_videomae_processor(checkpoint)
+            self.model = build_videomae_model(checkpoint).to(dtype=torch.float16)
             self.model.to(self.device)
             self.model.eval()
 

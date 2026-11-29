@@ -239,7 +239,11 @@ Examples:
 
         # Start training
         print(f"\nStarting {validation_result['config_type']} training...")
-        success = trainer.train(validation_result["config"], resume=args.resume)
+        try:
+            success = trainer.train(validation_result["config"], resume=args.resume)
+        except ValueError as e:
+            print(f"Error: {e}")
+            sys.exit(1)
 
         if success:
             print("Training completed successfully!")

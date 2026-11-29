@@ -13,12 +13,16 @@ from pathlib import Path
 import matplotlib.pyplot as plt
 from sklearn.metrics import confusion_matrix
 from sklearn.metrics import precision_recall_fscore_support, accuracy_score
-from typing import Dict, Any, List, Tuple, Optional
+from typing import Dict, Any, List, Tuple, Optional, Union
 
 import pytorchvideo.data
 from torchvision.transforms import Compose, Lambda, Resize
 from pytorchvideo.transforms import ApplyTransformToKey, UniformTemporalSubsample, Normalize
 from transformers import VideoMAEForVideoClassification, VideoMAEImageProcessor
+
+from ..utils.trusted_models import (
+    VideoMAECheckpoint, load_videomae_checkpoint, build_videomae_model, build_videomae_processor
+)
 
 
 def compute_videomae_metrics(pred, class_labels: List[str]) -> Dict[str, float]:
@@ -196,7 +200,7 @@ def create_videomae_datasets(
 
 
 def create_videomae_model(
-    model_name: str,
+    model_name: Union[str, VideoMAECheckpoint],
     label2id: Dict[str, int],
     id2label: Dict[int, str]
 ) -> Tuple[VideoMAEForVideoClassification, VideoMAEImageProcessor]:
@@ -204,16 +208,25 @@ def create_videomae_model(
     Create VideoMAE model and processor.
     
     Args:
-        model_name: HuggingFace model name
+        model_name: Pinned HuggingFace model name, a directory inside
+            VOLLEYBALL_TRUSTED_MODELS, or a checkpoint already loaded from one
         label2id: Label to ID mapping
         id2label: ID to label mapping
         
     Returns:
         Tuple of (model, processor)
+
+    Raises:
+        UntrustedModelError: If the model name is not a trusted source
     """
-    processor = VideoMAEImageProcessor.from_pretrained(model_name)
-    model = VideoMAEForVideoClassification.from_pretrained(
-        model_name,
+    if isinstance(model_name, VideoMAECheckpoint):
+        checkpoint = model_name
+    else:
+        checkpoint = load_videomae_checkpoint(model_name)
+
+    processor = build_videomae_processor(checkpoint)
+    model = build_videomae_model(
+        checkpoint,
         label2id=label2id,
         id2label=id2label,
         ignore_mismatched_sizes=True,

@@ -12,6 +12,7 @@ from transformers import TrainingArguments, Trainer
 from ultralytics import YOLO
 
 from ..settings import YOLOTrainingConfig, VideoMAETrainingConfig
+from ..utils.trusted_models import UntrustedModelError, load_videomae_checkpoint
 from .utils import (
     create_videomae_datasets, create_videomae_model, create_videomae_collate_fn,
     compute_videomae_metrics, create_yolo_training_args, validate_dataset_path,
@@ -146,6 +147,9 @@ class UnifiedTrainer:
             
         Returns:
             True if training was successful, False otherwise
+
+        Raises:
+            UntrustedModelError: If the configured model name is not a trusted source
         """
         try:
             self.logger.info("Starting VideoMAE training...")
@@ -155,6 +159,9 @@ class UnifiedTrainer:
             if not validate_dataset_path(config.dataset.data_dir):
                 self.logger.error(f"Invalid dataset path: {config.dataset.data_dir}")
                 return False
+
+            self.logger.info(f"Loading VideoMAE checkpoint: {config.model.model_name}")
+            checkpoint = load_videomae_checkpoint(config.model.model_name)
             
             # Create datasets
             self.logger.info("Creating VideoMAE datasets...")
@@ -168,7 +175,7 @@ class UnifiedTrainer:
             # Create model and processor
             self.logger.info("Creating VideoMAE model...")
             model, processor = create_videomae_model(
-                config.model.model_name,
+                checkpoint,
                 label2id,
                 id2label
             )
@@ -250,7 +257,9 @@ class UnifiedTrainer:
             
             self.logger.info("VideoMAE training completed successfully!")
             return True
-            
+
+        except UntrustedModelError:
+            raise
         except Exception as e:
             self.logger.error(f"VideoMAE training failed: {e}")
             return False

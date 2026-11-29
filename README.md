@@ -53,6 +53,22 @@ from ml_manager.utils.downloader import download_all_models
 download_all_models()
 ```
 
+### Trusted VideoMAE models
+
+VideoMAE checkpoints (game state inference and VideoMAE training) are only loaded from:
+
+- the Hugging Face repository `MCG-NJU/videomae-base`, at a pinned revision, or
+- a directory inside the folder named by the `VOLLEYBALL_TRUSTED_MODELS` environment variable.
+
+Local model names may be absolute paths inside that folder or paths relative to it. Parent-directory
+segments and symlinks are refused. The directory must hold `config.json`, `preprocessor_config.json` and
+`model.safetensors`. Directories that contain a pickled `pytorch_model.bin` are refused, so convert those
+once with `model.save_pretrained(path, safe_serialization=True)`.
+
+```bash
+export VOLLEYBALL_TRUSTED_MODELS="$PWD/weights"
+```
+
 ## 🔧 Configuration
 
 ### Using Default Settings
