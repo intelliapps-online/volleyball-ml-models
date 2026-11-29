@@ -12,7 +12,7 @@ from ..enums import YOLOModelType
 
 class YOLOModelConfig(BaseModel):
     """YOLO model configuration."""
-    size: str = Field(default="n", description="YOLO model size (n, s, m, l, x)")
+    size: Literal["n", "s", "m", "l", "x"] = Field(default="n", description="YOLO model size (n, s, m, l, x)")
     type: YOLOModelType = Field(default=YOLOModelType.DETECTION, description="Model type")
     num_classes: int = Field(default=6, description="Number of classes")
     imgsz: int = Field(default=640, description="Input image size")
